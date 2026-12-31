@@ -189,8 +189,8 @@ class SyncMoviesGUI:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("Movie Mirror Sync (rsync GUI)")
-        self.root.geometry("760x560")
-        self.root.minsize(640, 440)
+        self.root.geometry("760x620")
+        self.root.minsize(640, 500)
 
         self.process = None
         self.running = False
@@ -240,7 +240,7 @@ class SyncMoviesGUI:
 
         ttk.Checkbutton(
             frame_opts,
-            text="미러링 삭제 사용 (--delete: 원본에 없는 파일은 대상에서도 삭제)",
+            text="폴더별 교체 사용 (--delete: SRC에 있는 폴더 내부만 교체, DST 전용 폴더는 보존)",
             variable=self.delete_var,
         ).pack(side="left")
 
@@ -259,16 +259,24 @@ class SyncMoviesGUI:
 
         ttk.Button(frame_btns, text="로그 지우기", command=self.clear_log).pack(side="right")
 
-        # 로그 출력 영역
+        # --- 하단 상태바 (expand=True인 로그 창보다 반드시 먼저 pack) ---
+        status_bar = ttk.Label(
+            self.root,
+            textvariable=self.status_var,
+            relief="sunken",
+            anchor="w",
+            padding=(8, 4),  # macOS에서도 글자가 답답하지 않게 안쪽 여백 추가
+        )
+        status_bar.pack(fill="x", side="bottom")
+
+        # --- 로그 출력 영역 (남은 공간을 모두 차지) ---
         frame_log = ttk.LabelFrame(self.root, text="실행 로그")
         frame_log.pack(fill="both", expand=True, **pad)
 
-        self.log_box = scrolledtext.ScrolledText(frame_log, wrap="word", font=("monospace", 9))
+        self.log_box = scrolledtext.ScrolledText(
+            frame_log, wrap="word", font=("monospace", 9)
+        )
         self.log_box.pack(fill="both", expand=True, padx=6, pady=6)
-
-        # 상태바
-        status_bar = ttk.Label(self.root, textvariable=self.status_var, relief="sunken", anchor="w")
-        status_bar.pack(fill="x", side="bottom")
 
     def browse_src(self):
         cur = self.src_var.get().strip()
@@ -414,7 +422,8 @@ class SyncMoviesGUI:
                 else:
                     action = "신규 복제" if not exists_in_dst else "업데이트"
 
-                jobs.append((f"{dst_resolved} | {folder}", action, opts + [s_dir, d_dir], dst_resolved))
+                # 변경 후 (3개)
+                jobs.append((f"{dst_resolved} | {folder}", action, opts + [s_dir, d_dir]))
 
         if not jobs:
             msg = "실행할 수 있는 대상(DST) 폴더가 없습니다."
