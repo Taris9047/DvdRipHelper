@@ -1,0 +1,319 @@
+#!/usr/bin/python3
+import os
+import subprocess
+import threading
+import tkinter as tk
+from tkinter import filedialog, messagebox, scrolledtext, ttk
+from urllib.parse import unquote, urlparse
+
+
+def resolve_smb_path(raw_path: str) -> str:
+    """smb://host/share/subpath 주소를 GVFS 로컬 마운트 경로로 변환."""
+    raw_path = raw_path.strip()
+    if not raw_path.lower().startswith("smb://"):
+        return raw_path
+
+    parsed = urlparse(raw_path)
+    host = parsed.hostname
+    if not host:
+        raise ValueError(f"올바른 SMB 주소가 아닙니다:\n{raw_path}")
+
+    parts = [unquote(p) for p in parsed.path.lstrip("/").split("/") if p]
+    if not parts:
+        raise ValueError("SMB 주소에 공유 폴더 이름이 없습니다.\n예: smb://192.168.0.10/Movies")
+
+    share = parts[0]
+    sub_parts = parts[1:]
+
+    uid = os.getuid()
+    gvfs_dir = f"/run/user/{uid}/gvfs"
+    mount_uri = f"smb://{host}/{share}"
+
+    def find_gvfs_mount():
+        if not os.path.isdir(gvfs_dir):
+            return None
+        target_host = host.lower()
+        target_share = share.lower()
+        for name in os.listdir(gvfs_dir):
+            if not name.startswith("smb-share:"):
+                continue
+            meta = {}
+            for item in name[len("smb-share:"):].split(","):
+                if "=" in item:
+                    k, v = item.split("=", 1)
+                    meta[k.strip().lower()] = unquote(v.strip()).lower()
+            if meta.get("server") == target_host and meta.get("share") == target_share:
+                return os.path.join(gvfs_dir, name)
+        return None
+
+    mount_root = find_gvfs_mount()
+
+    if not mount_root:
+        res = subprocess.run(
+            ["gio", "mount", mount_uri],
+            capture_output=True,
+            text=True,
+        )
+        mount_root = find_gvfs_mount()
+        if not mount_root:
+            err = (res.stderr or res.stdout).strip()
+            raise RuntimeError(
+                f"SMB 공유 폴더를 마운트하지 못했습니다.\n\n"
+                f"먼저 파일 관리자(Nemo)에서 '{mount_uri}' 에 접속(로그인)한 뒤 다시 시도해 주세요.\n\n"
+                f"상세 오류: {err or '알 수 없는 오류'}"
+            )
+
+    return os.path.join(mount_root, *sub_parts)
+
+
+def is_smb_or_gvfs(raw_path: str, resolved_path: str) -> bool:
+    """원본 입력이 smb:// 이거나 변환된 경로가 GVFS SMB 마운트인지 판별."""
+    if raw_path.strip().lower().startswith("smb://"):
+        return True
+    norm = resolved_path.replace("\\", "/").lower()
+    return "/gvfs/smb-share:" in norm
+
+
+class SyncMoviesGUI:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.root.title("Movie Mirror Sync (rsync GUI)")
+        self.root.geometry("760x560")
+        self.root.minsize(640, 440)
+
+        self.process = None
+        self.running = False
+
+        self.src_var = tk.StringVar()
+        self.dst_var = tk.StringVar()
+        self.delete_var = tk.BooleanVar(value=True)
+        self.status_var = tk.StringVar(value="대기 중")
+
+        self._build_ui()
+
+    def _build_ui(self):
+        pad = {"padx": 10, "pady": 6}
+
+        # 경로 선택 영역
+        frame_paths = ttk.LabelFrame(self.root, text="폴더 설정 (로컬 경로 또는 smb://서버/공유폴더)")
+        frame_paths.pack(fill="x", **pad)
+        frame_paths.columnconfigure(1, weight=1)
+
+        ttk.Label(frame_paths, text="원본 (SRC):").grid(row=0, column=0, sticky="w", padx=8, pady=6)
+        ttk.Entry(frame_paths, textvariable=self.src_var).grid(row=0, column=1, sticky="ew", padx=4, pady=6)
+        ttk.Button(frame_paths, text="찾아보기...", command=self.browse_src).grid(row=0, column=2, padx=8, pady=6)
+
+        ttk.Label(frame_paths, text="대상 (DST):").grid(row=1, column=0, sticky="w", padx=8, pady=6)
+        ttk.Entry(frame_paths, textvariable=self.dst_var).grid(row=1, column=1, sticky="ew", padx=4, pady=6)
+        ttk.Button(frame_paths, text="찾아보기...", command=self.browse_dst).grid(row=1, column=2, padx=8, pady=6)
+
+        # 옵션 및 스왑 버튼
+        frame_opts = ttk.Frame(self.root)
+        frame_opts.pack(fill="x", padx=10, pady=2)
+
+        ttk.Checkbutton(
+            frame_opts,
+            text="미러링 삭제 사용 (--delete: 원본에 없는 파일은 대상에서도 삭제)",
+            variable=self.delete_var,
+        ).pack(side="left")
+
+        ttk.Button(frame_opts, text="⇄ 원본/대상 바꾸기", command=self.swap_dirs).pack(side="right")
+
+        # 실행 버튼 영역
+        frame_btns = ttk.Frame(self.root)
+        frame_btns.pack(fill="x", **pad)
+
+        self.btn_dry = ttk.Button(frame_btns, text="1. 미리보기 (Dry-Run)", command=lambda: self.start_sync(dry_run=True))
+        self.btn_dry.pack(side="left", padx=(0, 8))
+
+        self.btn_run = ttk.Button(frame_btns, text="2. 실제 동기화 실행", command=lambda: self.start_sync(dry_run=False))
+        self.btn_run.pack(side="left", padx=(0, 8))
+
+        self.btn_stop = ttk.Button(frame_btns, text="중단", command=self.stop_sync, state="disabled")
+        self.btn_stop.pack(side="left")
+
+        ttk.Button(frame_btns, text="로그 지우기", command=self.clear_log).pack(side="right")
+
+        # 로그 출력 영역
+        frame_log = ttk.LabelFrame(self.root, text="실행 로그")
+        frame_log.pack(fill="both", expand=True, **pad)
+
+        self.log_box = scrolledtext.ScrolledText(frame_log, wrap="word", font=("monospace", 9))
+        self.log_box.pack(fill="both", expand=True, padx=6, pady=6)
+
+        # 상태바
+        status_bar = ttk.Label(self.root, textvariable=self.status_var, relief="sunken", anchor="w")
+        status_bar.pack(fill="x", side="bottom")
+
+    def browse_src(self):
+        cur = self.src_var.get().strip()
+        init = cur if os.path.isdir(cur) else os.path.expanduser("~")
+        path = filedialog.askdirectory(title="원본 영화 폴더 선택", initialdir=init)
+        if path:
+            self.src_var.set(path)
+
+    def browse_dst(self):
+        cur = self.dst_var.get().strip()
+        gvfs_dir = f"/run/user/{os.getuid()}/gvfs"
+        init = cur if os.path.isdir(cur) else (gvfs_dir if os.path.isdir(gvfs_dir) else "/media")
+        path = filedialog.askdirectory(title="대상 폴더 (NAS / USB) 선택", initialdir=init)
+        if path:
+            self.dst_var.set(path)
+
+    def swap_dirs(self):
+        s, d = self.src_var.get(), self.dst_var.get()
+        self.src_var.set(d)
+        self.dst_var.set(s)
+
+    def clear_log(self):
+        self.log_box.delete("1.0", tk.END)
+
+    def append_log(self, text: str):
+        self.log_box.insert(tk.END, text)
+        self.log_box.see(tk.END)
+
+    def set_running_state(self, is_running: bool):
+        self.running = is_running
+        state_btn = "disabled" if is_running else "normal"
+        self.btn_dry.config(state=state_btn)
+        self.btn_run.config(state=state_btn)
+        self.btn_stop.config(state="normal" if is_running else "disabled")
+
+    def start_sync(self, dry_run: bool):
+        if self.running:
+            return
+
+        src_raw = self.src_var.get().strip()
+        dst_raw = self.dst_var.get().strip()
+
+        if not src_raw or not dst_raw:
+            messagebox.showwarning("경로 누락", "원본(SRC)과 대상(DST) 폴더를 모두 선택하거나 입력해 주세요.")
+            return
+
+        try:
+            src_resolved = resolve_smb_path(src_raw)
+            dst_resolved = resolve_smb_path(dst_raw)
+        except Exception as e:
+            messagebox.showerror("SMB 경로 오류", str(e))
+            return
+
+        if not os.path.isdir(src_resolved):
+            messagebox.showerror("오류", f"원본 폴더를 찾을 수 없습니다:\n{src_resolved}")
+            return
+
+        src = src_resolved.rstrip("/") + "/"
+        dst = dst_resolved.rstrip("/") + "/"
+
+        if os.path.abspath(src_resolved) == os.path.abspath(dst_resolved):
+            messagebox.showerror("오류", "원본과 대상 폴더가 같습니다.")
+            return
+
+        src_is_smb = is_smb_or_gvfs(src_raw, src_resolved)
+        dst_is_smb = is_smb_or_gvfs(dst_raw, dst_resolved)
+        use_smb_opts = src_is_smb or dst_is_smb
+        mode_label = "SAMBA/GVFS 안전 모드" if use_smb_opts else "로컬/외장 HDD 모드"
+
+        if not dry_run:
+            mode_txt = "미러링 삭제(--delete) 포함" if self.delete_var.get() else "복사/업데이트만 수행 (삭제 없음)"
+            ok = messagebox.askyesno(
+                "동기화 확인",
+                f"정말 실행하시겠습니까?\n\n"
+                f"원본: {src}\n"
+                f"대상: {dst}\n\n"
+                f"방식: {mode_label}\n"
+                f"모드: {mode_txt}\n\n"
+                f"(먼저 '미리보기'로 삭제될 파일을 확인하는 것을 권장합니다.)",
+            )
+            if not ok:
+                return
+
+        os.makedirs(dst, exist_ok=True)
+
+        if use_smb_opts:
+            # SAMBA / GVFS 환경: 권한·시간 변경 오류 방지용 옵션
+            cmd = [
+                "rsync",
+                "-rhv",
+                "--size-only",
+                "--progress",
+                "--no-perms",
+                "--no-owner",
+                "--no-group",
+                "--no-times",
+                "--omit-dir-times",
+                "--chmod=ugo=rwX",
+                "--inplace",
+                "--exclude=.DS_Store",
+                "--exclude=Thumbs.db",
+            ]
+        else:
+            # 일반 로컬 / 외장 HDD 환경: 기존 미러링 옵션 유지
+            cmd = [
+                "rsync",
+                "-rthv",
+                "--progress",
+                "--modify-window=1",
+                "--no-perms",
+                "--no-owner",
+                "--no-group",
+                "--exclude=.DS_Store",
+                "--exclude=Thumbs.db",
+            ]
+
+        if self.delete_var.get():
+            cmd.extend(["--delete", "--delete-delay"])
+        if dry_run:
+            cmd.append("--dry-run")
+        cmd.extend([src, dst])
+
+        self.set_running_state(True)
+        tag = f"{'미리보기(Dry-Run)' if dry_run else '실제 동기화'} - {mode_label}"
+        self.status_var.set(f"{tag} 진행 중...")
+        self.append_log(f"\n=== [{tag}] 시작 ===\n명령어: {' '.join(cmd)}\n\n")
+
+        thread = threading.Thread(target=self._run_rsync, args=(cmd, tag), daemon=True)
+        thread.start()
+
+    def _run_rsync(self, cmd, tag):
+        try:
+            self.process = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            for line in self.process.stdout:
+                self.root.after(0, self.append_log, line)
+
+            rc = self.process.wait()
+            if rc == 0:
+                msg = f"\n=== [{tag}] 완료! ===\n"
+                status = f"{tag} 완료"
+            else:
+                msg = f"\n=== [{tag}] 종료 (종료 코드: {rc}) ===\n"
+                status = f"{tag} 중단/오류 (코드 {rc})"
+
+            self.root.after(0, self.append_log, msg)
+            self.root.after(0, self.status_var.set, status)
+        except FileNotFoundError:
+            self.root.after(0, self.append_log, "오류: rsync 명령어를 찾을 수 없습니다.\n")
+            self.root.after(0, self.status_var.set, "오류: rsync 없음")
+        except Exception as e:
+            self.root.after(0, self.append_log, f"예외 발생: {e}\n")
+            self.root.after(0, self.status_var.set, "오류 발생")
+        finally:
+            self.process = None
+            self.root.after(0, self.set_running_state, False)
+
+    def stop_sync(self):
+        if self.process and self.process.poll() is None:
+            self.process.terminate()
+            self.append_log("\n[사용자 요청으로 작업을 중단했습니다.]\n")
+            self.status_var.set("중단됨")
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = SyncMoviesGUI(root)
+    root.mainloop()
