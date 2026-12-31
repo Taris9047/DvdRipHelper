@@ -235,83 +235,136 @@ class SyncMoviesGUI:
             messagebox.showerror("오류", f"원본 폴더를 찾을 수 없습니다:\n{src_resolved}")
             return
 
-        src = src_resolved.rstrip("/") + "/"
-        dst = dst_resolved.rstrip("/") + "/"
-
         if os.path.abspath(src_resolved) == os.path.abspath(dst_resolved):
             messagebox.showerror("오류", "원본과 대상 폴더가 같습니다.")
             return
+
+        ok_rsync, warn_msg = check_macos_rsync()
+        if not ok_rsync:
+            if not messagebox.askyesno("macOS rsync 버전 경고", warn_msg):
+                return
 
         src_is_smb = is_smb_or_gvfs(src_raw, src_resolved)
         dst_is_smb = is_smb_or_gvfs(dst_raw, dst_resolved)
         use_smb_opts = src_is_smb or dst_is_smb
         mode_label = "SAMBA/GVFS 안전 모드" if use_smb_opts else "로컬/외장 HDD 모드"
 
+        # SRC 바로 아래의 1단계 하위 폴더 목록 추출
+        try:
+            entries = sorted(os.listdir(src_resolved))
+        except Exception as e:
+            messagebox.showerror("오류", f"원본 폴더를 읽을 수 없습니다:\n{e}")
+            return
+
+        src_folders = [
+            name for name in entries
+            if os.path.isdir(os.path.join(src_resolved, name))
+        ]
+
         if not dry_run:
-            mode_txt = "미러링 삭제(--delete) 포함" if self.delete_var.get() else "복사/업데이트만 수행 (삭제 없음)"
+            mode_txt = (
+                "폴더별 교체 (--delete: SRC에 존재하는 폴더 내부만 교체, DST 전용 폴더는 보존)"
+                if self.delete_var.get()
+                else "폴더별 복사/업데이트만 수행 (삭제 없음)"
+            )
             ok = messagebox.askyesno(
                 "동기화 확인",
                 f"정말 실행하시겠습니까?\n\n"
-                f"원본: {src}\n"
-                f"대상: {dst}\n\n"
+                f"원본: {src_resolved}\n"
+                f"대상: {dst_resolved}\n"
+                f"대상 폴더 수: {len(src_folders)}개 (DST에만 있는 폴더는 유지됨)\n\n"
                 f"방식: {mode_label}\n"
                 f"모드: {mode_txt}\n\n"
-                f"(먼저 '미리보기'로 삭제될 파일을 확인하는 것을 권장합니다.)",
+                f"(먼저 '미리보기'로 변경 내역을 확인하는 것을 권장합니다.)",
             )
             if not ok:
                 return
-                
-        ok_rsync, warn_msg = check_macos_rsync()
-        if not ok_rsync:
-            if not messagebox.askyesno("macOS rsync 버전 경고", warn_msg):
-                return
-        
-        os.makedirs(dst, exist_ok=True)
+
+        os.makedirs(dst_resolved, exist_ok=True)
 
         if use_smb_opts:
-            # SAMBA / GVFS 환경: 권한·시간 변경 오류 방지용 옵션
-            cmd = [
-                "rsync",
-                "-rhv",
-                "--size-only",
-                "--progress",
-                "--no-perms",
-                "--no-owner",
-                "--no-group",
-                "--no-times",
-                "--omit-dir-times",
-                "--chmod=ugo=rwX",
-                "--inplace",
-                "--exclude=.DS_Store",
-                "--exclude=Thumbs.db",
+            base_opts = [
+                "rsync", "-rhv", "--size-only", "--progress",
+                "--no-perms", "--no-owner", "--no-group",
+                "--no-times", "--omit-dir-times",
+                "--chmod=ugo=rwX", "--inplace",
+                "--exclude=.DS_Store", "--exclude=Thumbs.db",
             ]
         else:
-            # 일반 로컬 / 외장 HDD 환경: 기존 미러링 옵션 유지
-            cmd = [
-                "rsync",
-                "-rthv",
-                "--progress",
-                "--modify-window=1",
-                "--no-perms",
-                "--no-owner",
-                "--no-group",
-                "--exclude=.DS_Store",
-                "--exclude=Thumbs.db",
+            base_opts = [
+                "rsync", "-rthv", "--progress", "--modify-window=1",
+                "--no-perms", "--no-owner", "--no-group",
+                "--exclude=.DS_Store", "--exclude=Thumbs.db",
             ]
 
-        if self.delete_var.get():
-            cmd.extend(["--delete", "--delete-delay"])
         if dry_run:
-            cmd.append("--dry-run")
-        cmd.extend([src, dst])
+            base_opts.append("--dry-run")
+
+        # 실행할 작업(폴더별) 목록 생성
+        jobs = []
+        for folder in src_folders:
+            s_dir = os.path.join(src_resolved, folder).rstrip("/") + "/"
+            d_dir = os.path.join(dst_resolved, folder).rstrip("/") + "/"
+            exists_in_dst = os.path.isdir(d_dir)
+
+            opts = list(base_opts)
+            if exists_in_dst and self.delete_var.get():
+                # 1. SRC 존재, DST 존재 -> DST 내용을 SRC 내용으로 교체
+                opts.extend(["--delete", "--delete-delay"])
+                action = "교체(--delete)" if self.delete_var.get() else "업데이트"
+            else:
+                # 2. SRC 존재, DST 미존재 -> 복제만 수행
+                action = "신규 복제"
+
+            jobs.append((folder, action, opts + [s_dir, d_dir]))
 
         self.set_running_state(True)
         tag = f"{'미리보기(Dry-Run)' if dry_run else '실제 동기화'} - {mode_label}"
-        self.status_var.set(f"{tag} 진행 중...")
-        self.append_log(f"\n=== [{tag}] 시작 ===\n명령어: {' '.join(cmd)}\n\n")
+        self.status_var.set(f"{tag} 진행 중... (총 {len(jobs)}개 폴더)")
+        self.append_log(
+            f"\n=== [{tag}] 시작 ===\n"
+            f"규칙: SRC에 있는 {len(jobs)}개 폴더만 처리 (DST에만 있는 폴더는 건드리지 않음)\n\n"
+        )
 
-        thread = threading.Thread(target=self._run_rsync, args=(cmd, tag), daemon=True)
+        thread = threading.Thread(target=self._run_rsync_jobs, args=(jobs, tag), daemon=True)
         thread.start()
+
+    def _run_rsync_jobs(self, jobs, tag):
+        try:
+            total = len(jobs)
+            for idx, (folder, action, cmd) in enumerate(jobs, start=1):
+                if not self.running:
+                    break
+
+                self.root.after(0, self.append_log, f"\n--- [{idx}/{total}] {folder} ({action}) ---\n")
+                self.root.after(0, self.status_var.set, f"{tag} [{idx}/{total}] {folder}...")
+
+                self.process = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                )
+                for line in self.process.stdout:
+                    self.root.after(0, self.append_log, line)
+
+                rc = self.process.wait()
+                if rc != 0:
+                    self.root.after(0, self.append_log, f"[경고] '{folder}' 종료 코드: {rc}\n")
+
+            if self.running:
+                self.root.after(0, self.append_log, f"\n=== [{tag}] 전체 완료! ===\n")
+                self.root.after(0, self.status_var.set, f"{tag} 완료")
+        except FileNotFoundError:
+            self.root.after(0, self.append_log, "오류: rsync 명령어를 찾을 수 없습니다.\n")
+            self.root.after(0, self.status_var.set, "오류: rsync 없음")
+        except Exception as e:
+            self.root.after(0, self.append_log, f"예외 발생: {e}\n")
+            self.root.after(0, self.status_var.set, "오류 발생")
+        finally:
+            self.process = None
+            self.root.after(0, self.set_running_state, False)
 
     def _run_rsync(self, cmd, tag):
         try:
@@ -355,4 +408,8 @@ class SyncMoviesGUI:
 if __name__ == "__main__":
     root = tk.Tk()
     app = SyncMoviesGUI(root)
+    # macOS Miniconda Tk 빈 화면(렌더링 누락) 방지 트릭
+    root.update_idletasks()
+    root.lift()
+    root.after(100, lambda: root.geometry(f"{root.winfo_width() + 1}x{root.winfo_height()}"))
     root.mainloop()
