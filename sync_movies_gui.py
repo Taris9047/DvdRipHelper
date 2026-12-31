@@ -8,10 +8,13 @@ from urllib.parse import unquote, urlparse
 import platform
 import time
 import shutil
+import json
 from urllib.parse import unquote, urlparse
 
 
 IS_MAC = platform.system() == "Darwin"
+
+CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sync_movies_config.json")
 
 
 def resolve_smb_path(raw_path: str) -> str:
@@ -196,8 +199,12 @@ class SyncMoviesGUI:
         self.dst_var = tk.StringVar()
         self.delete_var = tk.BooleanVar(value=True)
         self.status_var = tk.StringVar(value="대기 중")
+        
+        self.dst_entry_var = tk.StringVar()
+        self.dst_targets: list[str] = []
 
         self._build_ui()
+        self.load_config()
 
     def _build_ui(self):
         pad = {"padx": 10, "pady": 6}
@@ -211,9 +218,22 @@ class SyncMoviesGUI:
         ttk.Entry(frame_paths, textvariable=self.src_var).grid(row=0, column=1, sticky="ew", padx=4, pady=6)
         ttk.Button(frame_paths, text="찾아보기...", command=self.browse_src).grid(row=0, column=2, padx=8, pady=6)
 
-        ttk.Label(frame_paths, text="대상 (DST):").grid(row=1, column=0, sticky="w", padx=8, pady=6)
-        ttk.Entry(frame_paths, textvariable=self.dst_var).grid(row=1, column=1, sticky="ew", padx=4, pady=6)
-        ttk.Button(frame_paths, text="찾아보기...", command=self.browse_dst).grid(row=1, column=2, padx=8, pady=6)
+        ttk.Label(frame_paths, text="대상 추가 (DST):").grid(row=1, column=0, sticky="w", padx=8, pady=6)
+        ttk.Entry(frame_paths, textvariable=self.dst_entry_var).grid(row=1, column=1, sticky="ew", padx=4, pady=6)
+
+        dst_btn_box = ttk.Frame(frame_paths)
+        dst_btn_box.grid(row=1, column=2, padx=8, pady=6)
+        ttk.Button(dst_btn_box, text="찾아보기...", command=self.browse_dst).pack(side="left", padx=(0, 4))
+        ttk.Button(dst_btn_box, text="추가", command=self.add_dst).pack(side="left")
+
+        # 등록된 다중 DST 목록
+        ttk.Label(frame_paths, text="대상 목록:").grid(row=2, column=0, sticky="nw", padx=8, pady=4)
+        self.dst_listbox = tk.Listbox(frame_paths, height=4, selectmode=tk.EXTENDED)
+        self.dst_listbox.grid(row=2, column=1, sticky="ew", padx=4, pady=4)
+
+        ttk.Button(frame_paths, text="선택 삭제", command=self.remove_selected_dst).grid(
+            row=2, column=2, sticky="n", padx=8, pady=4
+        )
 
         # 옵션 및 스왑 버튼
         frame_opts = ttk.Frame(self.root)
@@ -259,17 +279,34 @@ class SyncMoviesGUI:
         path = filedialog.askdirectory(title="원본 영화 폴더 선택", initialdir=init)
         if path:
             self.src_var.set(path)
+        self.save_config()
 
     def browse_dst(self):
-        cur = self.dst_var.get().strip()
-        if IS_MAC:
-            init = cur if os.path.isdir(cur) else "/Volumes"
-        else:
-            gvfs_dir = f"/run/user/{os.getuid()}/gvfs"
-            init = cur if os.path.isdir(cur) else (gvfs_dir if os.path.isdir(gvfs_dir) else "/media")
-        path = filedialog.askdirectory(title="대상 폴더 (NAS / USB) 선택", initialdir=init)
+        path = filedialog.askdirectory(
+            title="대상 폴더 (NAS / USB / 내부 하드) 선택",
+            initialdir=self.dst_entry_var.get() or ("/Volumes" if os.path.isdir("/Volumes") else "/media"),
+        )
         if path:
-            self.dst_var.set(path)
+            self.dst_entry_var.set(path)
+
+    def add_dst(self):
+        raw = self.dst_entry_var.get().strip()
+        if not raw:
+            return
+        if raw in self.dst_targets:
+            messagebox.showinfo("중복 경로", "이미 대상 목록에 추가된 경로입니다.")
+            return
+        self.dst_targets.append(raw)
+        self.dst_listbox.insert(tk.END, raw)
+        self.dst_entry_var.set("")
+        self.save_config()
+
+    def remove_selected_dst(self):
+        selected = list(self.dst_listbox.curselection())
+        for idx in reversed(selected):
+            self.dst_listbox.delete(idx)
+            del self.dst_targets[idx]
+        self.save_config()
 
     def swap_dirs(self):
         s, d = self.src_var.get(), self.dst_var.get()
@@ -295,44 +332,30 @@ class SyncMoviesGUI:
             return
 
         src_raw = self.src_var.get().strip()
-        dst_raw = self.dst_var.get().strip()
+        if not src_raw:
+            messagebox.showwarning("경로 누락", "원본(SRC) 폴더를 선택하거나 입력해 주세요.")
+            return
 
-        if not src_raw or not dst_raw:
-            messagebox.showwarning("경로 누락", "원본(SRC)과 대상(DST) 폴더를 모두 선택하거나 입력해 주세요.")
+        # 입력창에 적어두고 '추가'를 안 눌렀을 때 자동으로 목록에 포함할지 편의 처리
+        targets = list(self.dst_targets)
+        pending = self.dst_entry_var.get().strip()
+        if not targets and pending:
+            targets = [pending]
+
+        if not targets:
+            messagebox.showwarning("대상 누락", "최소 1개 이상의 대상(DST) 폴더를 추가해 주세요.")
             return
 
         try:
             src_resolved = resolve_smb_path(src_raw)
-            dst_resolved = resolve_smb_path(dst_raw)
         except Exception as e:
-            messagebox.showwarning("SMB 마운트 필요", str(e))
+            messagebox.showwarning("SRC SMB 마운트 오류", str(e))
             return
-
-        # (선택) 변환된 실제 경로를 입력란이나 로그에 바로 보여주면 확인하기 편합니다.
-        if src_raw.lower().startswith("smb://"):
-            self.append_log(f"[SMB 변환] SRC: {src_raw} -> {src_resolved}\n")
-        if dst_raw.lower().startswith("smb://"):
-            self.append_log(f"[SMB 변환] DST: {dst_raw} -> {dst_resolved}\n")
 
         if not os.path.isdir(src_resolved):
             messagebox.showerror("오류", f"원본 폴더를 찾을 수 없습니다:\n{src_resolved}")
             return
 
-        if os.path.abspath(src_resolved) == os.path.abspath(dst_resolved):
-            messagebox.showerror("오류", "원본과 대상 폴더가 같습니다.")
-            return
-
-        ok_rsync, warn_msg = check_macos_rsync()
-        if not ok_rsync:
-            if not messagebox.askyesno("macOS rsync 버전 경고", warn_msg):
-                return
-
-        src_is_smb = is_smb_or_gvfs(src_raw, src_resolved)
-        dst_is_smb = is_smb_or_gvfs(dst_raw, dst_resolved)
-        use_smb_opts = src_is_smb or dst_is_smb
-        mode_label = "SAMBA/GVFS 안전 모드" if use_smb_opts else "로컬/외장 HDD 모드"
-
-        # SRC 바로 아래의 1단계 하위 폴더 목록 추출
         try:
             entries = sorted(os.listdir(src_resolved))
         except Exception as e:
@@ -343,75 +366,93 @@ class SyncMoviesGUI:
             name for name in entries
             if os.path.isdir(os.path.join(src_resolved, name))
         ]
+        src_is_smb = is_smb_or_gvfs(src_raw, src_resolved)
+
+        # 각 DST별로 경로 확인 및 rsync 작업(jobs) 구성
+        resolved_summary = []
+        jobs = []
+        skipped_dsts = []
+
+        for dst_raw in targets:
+            try:
+                dst_resolved = resolve_smb_path(dst_raw)
+            except Exception as e:
+                skipped_dsts.append(f"- {dst_raw}\n  사유: {e}")
+                continue
+
+            if os.path.abspath(src_resolved) == os.path.abspath(dst_resolved):
+                skipped_dsts.append(f"- {dst_raw}\n  사유: 원본(SRC)과 같은 폴더입니다.")
+                continue
+
+            dst_is_smb = is_smb_or_gvfs(dst_raw, dst_resolved)
+            use_smb_opts = src_is_smb or dst_is_smb
+            mode_label = "SAMBA/GVFS 안전 모드" if use_smb_opts else "로컬/외장 HDD 모드"
+
+            if use_smb_opts:
+                base_opts = [
+                    "rsync", "-rhv", "--size-only", "--progress",
+                    "--no-perms", "--no-owner", "--no-group",
+                    "--no-times", "--omit-dir-times",
+                    "--chmod=ugo=rwX", "--inplace",
+                    "--exclude=.DS_Store", "--exclude=Thumbs.db",
+                ]
+            else:
+                base_opts = [
+                    "rsync", "-rthv", "--progress", "--modify-window=1",
+                    "--no-perms", "--no-owner", "--no-group",
+                    "--exclude=.DS_Store", "--exclude=Thumbs.db",
+                ]
+
+            self.save_config()
+
+            if dry_run:
+                base_opts.append("--dry-run")
+
+            resolved_summary.append(f"• {dst_resolved} [{mode_label}]")
+
+            for folder in src_folders:
+                s_dir = os.path.join(src_resolved, folder).rstrip("/") + "/"
+                d_dir = os.path.join(dst_resolved, folder).rstrip("/") + "/"
+                exists_in_dst = os.path.isdir(d_dir)
+
+                opts = list(base_opts)
+                if exists_in_dst and self.delete_var.get():
+                    opts.extend(["--delete", "--delete-delay"])
+                    action = "교체(--delete)"
+                else:
+                    action = "신규 복제" if not exists_in_dst else "업데이트"
+
+                jobs.append((f"{dst_resolved} | {folder}", action, opts + [s_dir, d_dir], dst_resolved))
+
+        if not jobs:
+            msg = "실행할 수 있는 대상(DST) 폴더가 없습니다."
+            if skipped_dsts:
+                msg += "\n\n건너뛴 대상:\n" + "\n".join(skipped_dsts)
+            messagebox.showwarning("실행 불가", msg)
+            return
 
         if not dry_run:
-            mode_txt = (
-                "폴더별 교체 (--delete: SRC에 존재하는 폴더 내부만 교체, DST 전용 폴더는 보존)"
-                if self.delete_var.get()
-                else "폴더별 복사/업데이트만 수행 (삭제 없음)"
-            )
+            summary_txt = "\n".join(resolved_summary)
+            skip_txt = ("\n\n건너뛸 대상:\n" + "\n".join(skipped_dsts)) if skipped_dsts else ""
             ok = messagebox.askyesno(
-                "동기화 확인",
-                f"정말 실행하시겠습니까?\n\n"
+                "다중 대상 동기화 확인",
                 f"원본: {src_resolved}\n"
-                f"대상: {dst_resolved}\n"
-                f"대상 폴더 수: {len(src_folders)}개 (DST에만 있는 폴더는 유지됨)\n\n"
-                f"방식: {mode_label}\n"
-                f"모드: {mode_txt}\n\n"
-                f"(먼저 '미리보기'로 변경 내역을 확인하는 것을 권장합니다.)",
+                f"원본 폴더 수: {len(src_folders)}개 (DST 전용 폴더는 보존)\n\n"
+                f"대상 목록 ({len(resolved_summary)}곳):\n{summary_txt}{skip_txt}\n\n"
+                f"계속 진행하시겠습니까?",
             )
             if not ok:
                 return
 
-        os.makedirs(dst_resolved, exist_ok=True)
-
-        if use_smb_opts:
-            base_opts = [
-                "rsync", "-rhv", "--size-only", "--progress",
-                "--no-perms", "--no-owner", "--no-group",
-                "--no-times", "--omit-dir-times",
-                "--chmod=ugo=rwX", "--inplace",
-                "--exclude=.DS_Store", "--exclude=Thumbs.db",
-            ]
-        else:
-            base_opts = [
-                "rsync", "-rthv", "--progress", "--modify-window=1",
-                "--no-perms", "--no-owner", "--no-group",
-                "--exclude=.DS_Store", "--exclude=Thumbs.db",
-            ]
-
-        if dry_run:
-            base_opts.append("--dry-run")
-
-        # 실행할 작업(폴더별) 목록 생성
-        jobs = []
-        for folder in src_folders:
-            s_dir = os.path.join(src_resolved, folder).rstrip("/") + "/"
-            d_dir = os.path.join(dst_resolved, folder).rstrip("/") + "/"
-            exists_in_dst = os.path.isdir(d_dir)
-
-            opts = list(base_opts)
-            if exists_in_dst and self.delete_var.get():
-                # 1. SRC 존재, DST 존재 -> DST 내용을 SRC 내용으로 교체
-                opts.extend(["--delete", "--delete-delay"])
-                action = "교체(--delete)" if self.delete_var.get() else "업데이트"
-            else:
-                # 2. SRC 존재, DST 미존재 -> 복제만 수행
-                action = "신규 복제"
-
-            jobs.append((folder, action, opts + [s_dir, d_dir]))
-
         self.set_running_state(True)
-        tag = f"{'미리보기(Dry-Run)' if dry_run else '실제 동기화'} - {mode_label}"
-        self.status_var.set(f"{tag} 진행 중... (총 {len(jobs)}개 폴더)")
-        self.append_log(
-            f"\n=== [{tag}] 시작 ===\n"
-            f"규칙: SRC에 있는 {len(jobs)}개 폴더만 처리 (DST에만 있는 폴더는 건드리지 않음)\n\n"
-        )
+        tag = "미리보기(Dry-Run)" if dry_run else "실제 다중 동기화"
+        self.status_var.set(f"{tag} 진행 중... (대상 {len(resolved_summary)}곳 / 작업 {len(jobs)}건)")
+        self.append_log(f"\n=== [{tag}] 시작 (대상 {len(resolved_summary)}곳) ===\n")
+        for s in skipped_dsts:
+            self.append_log(f"[건너뜀] {s}\n")
 
         thread = threading.Thread(target=self._run_rsync_jobs, args=(jobs, tag), daemon=True)
         thread.start()
-
     def _run_rsync_jobs(self, jobs, tag):
         try:
             total = len(jobs)
@@ -486,6 +527,39 @@ class SyncMoviesGUI:
             self.process.terminate()
             self.append_log("\n[사용자 요청으로 작업을 중단했습니다.]\n")
             self.status_var.set("중단됨")
+
+    def load_config(self):
+        if not os.path.isfile(CONFIG_PATH):
+            return
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+
+            src = data.get("src", "")
+            if src:
+                self.src_var.set(src)
+
+            self.dst_targets = list(data.get("dst_targets", []))
+            self.dst_listbox.delete(0, tk.END)
+            for path in self.dst_targets:
+                self.dst_listbox.insert(tk.END, path)
+
+            if "delete_mode" in data:
+                self.delete_var.set(bool(data["delete_mode"]))
+        except Exception as e:
+            self.append_log(f"[설정 불러오기 오류] {e}\n")
+
+    def save_config(self):
+        data = {
+            "src": self.src_var.get().strip(),
+            "dst_targets": self.dst_targets,
+            "delete_mode": self.delete_var.get(),
+        }
+        try:
+            with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            self.append_log(f"[설정 저장 오류] {e}\n")
 
 
 if __name__ == "__main__":
