@@ -225,6 +225,14 @@ class SyncMoviesGUI:
             return
 
         try:
+            if src_raw.startswith("smb://") or dst_raw.startswith("smb://"):
+                messagebox.showwarning(
+                    "SMB 경로 안내",
+                    "rsync는 smb:// 주소를 직접 처리할 수 없습니다.\n\n"
+                    "• Linux: 파일 관리자에서 먼저 접속한 뒤 /run/user/.../gvfs/ 경로 선택\n"
+                    "• macOS: Finder(Cmd+K)로 먼저 연결한 뒤 /Volumes/공유폴더 경로 선택",
+                )
+                return
             src_resolved = resolve_smb_path(src_raw)
             dst_resolved = resolve_smb_path(dst_raw)
         except Exception as e:
