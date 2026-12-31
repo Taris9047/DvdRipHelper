@@ -1,5 +1,6 @@
 #!/usr/bin/python3
-"""Movie Mirror Sync (rsync GUI).
+"""Movie Mirror Sync (rsync GUI). 
+Version 0.1.0
 
 원본(SRC) 폴더의 1단계 하위 폴더들을 기준으로 다중 대상(DST) 폴더와
 폴더별 미러링 동기화를 수행하는 Tkinter GUI 유틸리티.
@@ -26,7 +27,7 @@ CONFIG_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
     "sync_movies_config.json",
 )
-
+__version__ = "0.1.0"
 
 def resolve_smb_path(raw_path: str) -> str:
     """smb://host/share/subpath 주소를 OS에 마운트된 로컬 경로로 변환한다.
@@ -113,7 +114,7 @@ class SyncMoviesGUI:
 
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("Movie Mirror Sync (rsync GUI)")
+        self.root.title(f"Movie Mirror Sync (rsync GUI) v{__version__}")
         self.root.geometry("760x620")
         self.root.minsize(640, 500)
 
@@ -408,7 +409,7 @@ class SyncMoviesGUI:
             f"{tag} 진행 중... (대상 {len(resolved_summary)}곳 / 작업 {len(jobs)}건)"
         )
         self.append_log(
-            f"\n=== [{tag}] 시작 (대상 {len(resolved_summary)}곳) ===\n"
+            f"\n=== [v{__version__}|{tag}] 시작 (대상 {len(resolved_summary)}곳) ===\n"
         )
         for s in skipped_dsts:
             self.append_log(f"[건너뜀] {s}\n")
