@@ -391,9 +391,10 @@ class SyncMoviesGUI:
             if use_smb_opts:
                 base_opts = [
                     "rsync", "-rhv", "--size-only", "--progress",
+                    "--partial", "--inplace", "--timeout=60",
                     "--no-perms", "--no-owner", "--no-group",
                     "--no-times", "--omit-dir-times",
-                    "--chmod=ugo=rwX", "--inplace",
+                    "--chmod=ugo=rwX",
                     "--exclude=.DS_Store", "--exclude=Thumbs.db",
                 ]
             else:
@@ -454,35 +455,73 @@ class SyncMoviesGUI:
 
         thread = threading.Thread(target=self._run_rsync_jobs, args=(jobs, tag), daemon=True)
         thread.start()
-    def _run_rsync_jobs(self, jobs, tag):
+
+    def _run_rsync_jobs(self, jobs: list[tuple[str, str, list[str]]], tag: str):
+        """백그라운드 스레드에서 폴더별 rsync 명령들을 순차 실행한다."""
+        retry_codes = {10, 11, 12, 23, 30, 35}  # 네트워크/IO/타임아웃 관련 종료 코드
+        max_retries = 2
+
         try:
             total = len(jobs)
-            for idx, (folder, action, cmd) in enumerate(jobs, start=1):
+            for idx, (label, action, cmd) in enumerate(jobs, start=1):
                 if not self.running:
                     break
 
-                self.root.after(0, self.append_log, f"\n--- [{idx}/{total}] {folder} ({action}) ---\n")
-                self.root.after(0, self.status_var.set, f"{tag} [{idx}/{total}] {folder}...")
+                attempt = 0
+                while self.running:
+                    attempt += 1
+                    suffix = f" (재시도 {attempt - 1}/{max_retries})" if attempt > 1 else ""
+                    self.root.after(
+                        0,
+                        self.append_log,
+                        f"\n--- [{idx}/{total}] {label} ({action}){suffix} ---\n",
+                    )
+                    self.root.after(
+                        0,
+                        self.status_var.set,
+                        f"{tag} [{idx}/{total}] {label}{suffix}...",
+                    )
 
-                self.process = subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    bufsize=1,
-                )
-                for line in self.process.stdout:
-                    self.root.after(0, self.append_log, line)
+                    self.process = subprocess.Popen(
+                        cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        bufsize=1,
+                    )
+                    if self.process.stdout:
+                        for line in self.process.stdout:
+                            self.root.after(0, self.append_log, line)
 
-                rc = self.process.wait()
-                if rc != 0:
-                    self.root.after(0, self.append_log, f"[경고] '{folder}' 종료 코드: {rc}\n")
+                    rc = self.process.wait()
+                    if rc == 0:
+                        break
+
+                    if rc in retry_codes and attempt <= max_retries and self.running:
+                        self.root.after(
+                            0,
+                            self.append_log,
+                            f"[재시도 대기] '{label}' 종료 코드 {rc} - 5초 후 다시 시도합니다...\n",
+                        )
+                        time.sleep(5)
+                        continue
+
+                    self.root.after(
+                        0,
+                        self.append_log,
+                        f"[경고] '{label}' 최종 실패 (종료 코드: {rc})\n",
+                    )
+                    break
 
             if self.running:
-                self.root.after(0, self.append_log, f"\n=== [{tag}] 전체 완료! ===\n")
+                self.root.after(
+                    0, self.append_log, f"\n=== [{tag}] 전체 완료! ===\n"
+                )
                 self.root.after(0, self.status_var.set, f"{tag} 완료")
         except FileNotFoundError:
-            self.root.after(0, self.append_log, "오류: rsync 명령어를 찾을 수 없습니다.\n")
+            self.root.after(
+                0, self.append_log, "오류: rsync 명령어를 찾을 수 없습니다.\n"
+            )
             self.root.after(0, self.status_var.set, "오류: rsync 없음")
         except Exception as e:
             self.root.after(0, self.append_log, f"예외 발생: {e}\n")
