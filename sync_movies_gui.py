@@ -5,10 +5,15 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 from urllib.parse import unquote, urlparse
+import platform
+import time
+import shutil
 
+
+IS_MAC = platform.system() == "Darwin"
 
 def resolve_smb_path(raw_path: str) -> str:
-    """smb://host/share/subpath 주소를 GVFS 로컬 마운트 경로로 변환."""
+    """smb://host/share/subpath 주소를 OS별 로컬 마운트 경로로 변환."""
     raw_path = raw_path.strip()
     if not raw_path.lower().startswith("smb://"):
         return raw_path
@@ -24,54 +29,80 @@ def resolve_smb_path(raw_path: str) -> str:
 
     share = parts[0]
     sub_parts = parts[1:]
-
-    uid = os.getuid()
-    gvfs_dir = f"/run/user/{uid}/gvfs"
     mount_uri = f"smb://{host}/{share}"
 
-    def find_gvfs_mount():
-        if not os.path.isdir(gvfs_dir):
-            return None
-        target_host = host.lower()
-        target_share = share.lower()
-        for name in os.listdir(gvfs_dir):
-            if not name.startswith("smb-share:"):
-                continue
-            meta = {}
-            for item in name[len("smb-share:"):].split(","):
-                if "=" in item:
-                    k, v = item.split("=", 1)
-                    meta[k.strip().lower()] = unquote(v.strip()).lower()
-            if meta.get("server") == target_host and meta.get("share") == target_share:
-                return os.path.join(gvfs_dir, name)
-        return None
-
-    mount_root = find_gvfs_mount()
-
-    if not mount_root:
-        res = subprocess.run(
-            ["gio", "mount", mount_uri],
-            capture_output=True,
-            text=True,
-        )
-        mount_root = find_gvfs_mount()
-        if not mount_root:
-            err = (res.stderr or res.stdout).strip()
+    # --- macOS (M4 맥북 프로 등) 처리 ---
+    if IS_MAC:
+        mount_root = os.path.join("/Volumes", share)
+        if not os.path.isdir(mount_root):
+            # Finder를 통해 SMB 볼륨 마운트 시도
+            subprocess.run(
+                ["osascript", "-e", f'mount volume "{mount_uri}"'],
+                capture_output=True,
+                text=True,
+            )
+            # 마운트 대기 (최대 3초)
+            for _ in range(6):
+                if os.path.isdir(mount_root):
+                    break
+                time.sleep(0.5)
+        if not os.path.isdir(mount_root):
             raise RuntimeError(
                 f"SMB 공유 폴더를 마운트하지 못했습니다.\n\n"
-                f"먼저 파일 관리자(Nemo)에서 '{mount_uri}' 에 접속(로그인)한 뒤 다시 시도해 주세요.\n\n"
-                f"상세 오류: {err or '알 수 없는 오류'}"
+                f"Finder에서 Cmd+K를 눌러 '{mount_uri}' 에 먼저 연결한 뒤 다시 시도해 주세요."
             )
+        return os.path.join(mount_root, *sub_parts)
 
-    return os.path.join(mount_root, *sub_parts)
+    # --- Linux (Mint / Ubuntu / Fedora) 처리 ---
+    uid = os.getuid()
+    gvfs_dir = f"/run/user/{uid}/gvfs"
 
 
 def is_smb_or_gvfs(raw_path: str, resolved_path: str) -> bool:
-    """원본 입력이 smb:// 이거나 변환된 경로가 GVFS SMB 마운트인지 판별."""
+    """SMB 주소이거나 Linux GVFS / macOS /Volumes 마운트인지 판별."""
     if raw_path.strip().lower().startswith("smb://"):
         return True
     norm = resolved_path.replace("\\", "/").lower()
-    return "/gvfs/smb-share:" in norm
+    return "/gvfs/smb-share:" in norm or (IS_MAC and norm.startswith("/volumes/"))
+
+
+
+def check_macos_rsync() -> tuple[bool, str]:
+    """macOS에서 GNU rsync 3.x(Homebrew)가 잡히는지 확인."""
+    if not IS_MAC:
+        return True, ""
+
+    rsync_path = shutil.which("rsync")
+    if not rsync_path:
+        return False, (
+            "rsync 명령어를 찾을 수 없습니다.\n\n"
+            "터미널에서 아래 명령어로 설치해 주세요:\n"
+            "  brew install rsync"
+        )
+
+    try:
+        res = subprocess.run(
+            [rsync_path, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        first_line = (res.stdout or res.stderr).splitlines()[0]
+    except Exception:
+        return True, ""
+
+    # macOS 기본 내장 rsync는 보통 openrsync이거나 version 2.6.x
+    if "openrsync" in first_line.lower() or "version 2." in first_line.lower():
+        return False, (
+            f"현재 macOS 기본 rsync가 감지되었습니다.\n"
+            f"({rsync_path}: {first_line})\n\n"
+            "일부 옵션(--delete-delay 등)에서 오류가 발생할 수 있으므로\n"
+            "Homebrew로 최신 rsync 설치를 권장합니다:\n\n"
+            "  brew install rsync\n\n"
+            "그래도 계속 실행하시겠습니까?"
+        )
+
+    return True, ""
 
 
 class SyncMoviesGUI:
@@ -154,8 +185,11 @@ class SyncMoviesGUI:
 
     def browse_dst(self):
         cur = self.dst_var.get().strip()
-        gvfs_dir = f"/run/user/{os.getuid()}/gvfs"
-        init = cur if os.path.isdir(cur) else (gvfs_dir if os.path.isdir(gvfs_dir) else "/media")
+        if IS_MAC:
+            init = cur if os.path.isdir(cur) else "/Volumes"
+        else:
+            gvfs_dir = f"/run/user/{os.getuid()}/gvfs"
+            init = cur if os.path.isdir(cur) else (gvfs_dir if os.path.isdir(gvfs_dir) else "/media")
         path = filedialog.askdirectory(title="대상 폴더 (NAS / USB) 선택", initialdir=init)
         if path:
             self.dst_var.set(path)
@@ -226,7 +260,12 @@ class SyncMoviesGUI:
             )
             if not ok:
                 return
-
+                
+        ok_rsync, warn_msg = check_macos_rsync()
+        if not ok_rsync:
+            if not messagebox.askyesno("macOS rsync 버전 경고", warn_msg):
+                return
+        
         os.makedirs(dst, exist_ok=True)
 
         if use_smb_opts:
