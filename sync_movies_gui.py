@@ -196,7 +196,6 @@ class SyncMoviesGUI:
         self.running = False
 
         self.src_var = tk.StringVar()
-        self.dst_var = tk.StringVar()
         self.delete_var = tk.BooleanVar(value=True)
         self.status_var = tk.StringVar(value="대기 중")
         
@@ -244,8 +243,6 @@ class SyncMoviesGUI:
             text="미러링 삭제 사용 (--delete: 원본에 없는 파일은 대상에서도 삭제)",
             variable=self.delete_var,
         ).pack(side="left")
-
-        ttk.Button(frame_opts, text="⇄ 원본/대상 바꾸기", command=self.swap_dirs).pack(side="right")
 
         # 실행 버튼 영역
         frame_btns = ttk.Frame(self.root)
@@ -307,11 +304,6 @@ class SyncMoviesGUI:
             self.dst_listbox.delete(idx)
             del self.dst_targets[idx]
         self.save_config()
-
-    def swap_dirs(self):
-        s, d = self.src_var.get(), self.dst_var.get()
-        self.src_var.set(d)
-        self.dst_var.set(s)
 
     def clear_log(self):
         self.log_box.delete("1.0", tk.END)
