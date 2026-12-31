@@ -8,9 +8,86 @@ from urllib.parse import unquote, urlparse
 import platform
 import time
 import shutil
+from urllib.parse import unquote, urlparse
 
 
 IS_MAC = platform.system() == "Darwin"
+
+
+def resolve_smb_path(raw_path: str) -> str:
+    """
+    smb://host/share/sub/path 형태가 들어오면 OS에 마운트된 로컬 경로로 변환한다.
+    이미 일반 경로라면 그대로 반환한다.
+    마운트되어 있지 않으면 ValueError를 발생시킨다.
+    """
+    raw_path = raw_path.strip()
+    if not raw_path.lower().startswith("smb://"):
+        return raw_path
+
+    parsed = urlparse(raw_path)
+    host = (parsed.hostname or "").lower()
+    parts = [p for p in unquote(parsed.path).split("/") if p]
+
+    if not host or not parts:
+        raise ValueError(
+            "올바른 smb:// 형식이 아닙니다.\n"
+            "예: smb://서버주소/공유폴더/하위경로"
+        )
+
+    share = parts[0]
+    sub_path = os.path.join(*parts[1:]) if len(parts) > 1 else ""
+    system = platform.system()
+
+    # 1) Linux: GVFS 마운트 경로 탐색 (/run/user/<uid>/gvfs/smb-share:server=...,share=...)
+    if system == "Linux":
+        uid = os.getuid()
+        gvfs_root = f"/run/user/{uid}/gvfs"
+        if os.path.isdir(gvfs_root):
+            for entry in os.listdir(gvfs_root):
+                if not entry.startswith("smb-share:"):
+                    continue
+                low = entry.lower()
+                if f"server={host}" in low and f"share={share.lower()}" in low:
+                    candidate = os.path.join(gvfs_root, entry, sub_path)
+                    if os.path.exists(candidate):
+                        return candidate
+                    return candidate  # 폴더가 아직 없으면 rsync/makedirs가 처리하도록 반환
+
+        raise ValueError(
+            f"'{raw_path}' 가 아직 리눅스에 마운트되어 있지 않습니다.\n\n"
+            f"파일 관리자(Nemo 등)에서 먼저 'smb://{host}/{share}' 로 접속(마운트)한 뒤 "
+            f"다시 실행해 주세요."
+        )
+
+    # 2) macOS: /Volumes/<share> 또는 mount 출력으로 탐색
+    if system == "Darwin":
+        # 방법 A: 일반적인 /Volumes/<share> 경로
+        vol_candidate = os.path.join("/Volumes", share, sub_path)
+        if os.path.ismount(os.path.join("/Volumes", share)):
+            return vol_candidate
+
+        # 방법 B: 이름이 /Volumes/share-1 등으로 바뀐 경우 mount 출력 확인
+        try:
+            out = subprocess.check_output(["mount"], text=True, stderr=subprocess.DEVNULL)
+            for line in out.splitlines():
+                if "(smbfs" not in line and "smbfs" not in line:
+                    continue
+                low = line.lower()
+                if f"@{host}/{share.lower()}" in low or f"//{host}/{share.lower()}" in low:
+                    # 형식 예: //user@host/share on /Volumes/share (smbfs, ...)
+                    if " on " in line:
+                        mnt_point = line.split(" on ", 1)[1].split(" (", 1)[0].strip()
+                        return os.path.join(mnt_point, sub_path)
+        except Exception:
+            pass
+
+        raise ValueError(
+            f"'{raw_path}' 가 아직 macOS에 마운트되어 있지 않습니다.\n\n"
+            f"Finder에서 Cmd+K 를 눌러 'smb://{host}/{share}' 에 먼저 연결한 뒤 "
+            f"다시 실행해 주세요."
+        )
+
+    raise ValueError("현재 OS에서는 smb:// 자동 경로 변환을 지원하지 않습니다.")
 
 def resolve_smb_path(raw_path: str) -> str:
     """smb://host/share/subpath 주소를 OS별 로컬 마운트 경로로 변환."""
@@ -225,19 +302,17 @@ class SyncMoviesGUI:
             return
 
         try:
-            if src_raw.startswith("smb://") or dst_raw.startswith("smb://"):
-                messagebox.showwarning(
-                    "SMB 경로 안내",
-                    "rsync는 smb:// 주소를 직접 처리할 수 없습니다.\n\n"
-                    "• Linux: 파일 관리자에서 먼저 접속한 뒤 /run/user/.../gvfs/ 경로 선택\n"
-                    "• macOS: Finder(Cmd+K)로 먼저 연결한 뒤 /Volumes/공유폴더 경로 선택",
-                )
-                return
             src_resolved = resolve_smb_path(src_raw)
             dst_resolved = resolve_smb_path(dst_raw)
         except Exception as e:
-            messagebox.showerror("SMB 경로 오류", str(e))
+            messagebox.showwarning("SMB 마운트 필요", str(e))
             return
+
+        # (선택) 변환된 실제 경로를 입력란이나 로그에 바로 보여주면 확인하기 편합니다.
+        if src_raw.lower().startswith("smb://"):
+            self.append_log(f"[SMB 변환] SRC: {src_raw} -> {src_resolved}\n")
+        if dst_raw.lower().startswith("smb://"):
+            self.append_log(f"[SMB 변환] DST: {dst_raw} -> {dst_resolved}\n")
 
         if not os.path.isdir(src_resolved):
             messagebox.showerror("오류", f"원본 폴더를 찾을 수 없습니다:\n{src_resolved}")
